@@ -14,6 +14,14 @@
 
 默认沿用用户目录 .codex/skills/xiaohongshu-search/local.json 的 port_file。也可设置 XHS_CDP_PORT_FILE 或 XHS_CDP_PORT 指向已授权的本机专用浏览器。不要向网络开放调试接口。离线命令无需浏览器。
 
+## 排序与跟读
+
+    & $x search "盈利稳定性" --sort latest --new-only --limit 20 --topic quant
+    & $x search "盈利稳定性" --sort comments --new-only --limit 20 --topic quant
+    & $x read 笔记ID --comments 30 --replies 3 --topic quant
+
+--sort 支持 default（默认综合）、latest（最新）、likes（最多点赞）、comments（最多评论）、saves（最多收藏），只用于 search 或 read 时的关键词搜索。非默认排序会核对页面选中项和首批卡片变化，无法确认时停止。索引会记录每条笔记最近一次命中的搜索词、排序和滚动深度，read 重新访问时沿用，仍可能因排名变化找不到。可用 --query 和 --sort 手动指定。
+
 ## 研究流程
 
     & $x search "盈利稳定性" --topic quant --limit 40 --scroll 6 --new-only
@@ -25,9 +33,9 @@
     & $x author 作者ID --topic quant --new-only
     & $x local "盈利" --author 作者ID
 
-- search 和 author 输出笔记 ID、标题、作者、作者 ID。limit 限制检查的不同笔记总数，new-only 仅显示本机从未入库的记录。每次默认滚动最多 4 次，上限 20 次。作者追踪通过重复执行 author 完成，没有订阅或后台任务。
+- search 和 author 输出笔记 ID、标题、作者、作者 ID。--limit 限制输出数量，--new-only 按新增记录计数，跳过旧笔记后继续查找。默认滚动最多 4 次，新增模式最多 10 次。可用 --scroll 设置 0 到 20 次。单次最多检查 200 条不同笔记，页面到底且连续三轮无新增卡片时提前停止。作者追踪通过重复执行 author 完成，没有订阅或后台任务。
 - read 默认重用已有缓存。需要更新评论或全文时加 --refresh 并指定所需评论数和图片页数。搜索排名变化时可用 --query 指定另一个能找到此条目的搜索词。show 只读本地。普通读取不等于用户已审阅。
-- 评论仅采集网页已加载部分，尝试展开部分回复，不保证完整或保存楼层关系。图片 OCR 仅识别可见轮播截图，最多 30 页，视频和小字可能漏读，数值需核对原图。截图只在内存中处理。
+- 评论按页面顺序编号，回复标明所属主楼和可见作者标签，不推断具体回复对象。--replies 0 到 5 指定尝试展开折叠回复的次数，默认 0，正数会重新访问页面。--comments 限制主楼和回复合计条数，最多 60 条。网页未加载的内容不会收录。图片 OCR 仅识别可见轮播截图，最多 30 页，视频和小字可能漏读，数值需核对原图。截图只在内存中处理。
 - local 检索标题、作者、正文、评论和 OCR。至少 3 个字符使用 FTS5，短词扫描。默认跨主题查找，--topic-only 限本主题。未标记等同于 --unread。mark 支持读过、跟进、已验证、跳过，每个主题独立。
 - 默认存储在本项目 data/notes.sqlite，可用 XHS_DATA 指定私有目录。数据库未加密，缓存文字、作者和历史查询仅留本地。不要提交或分享数据、账户资料和访问参数。仅在授权范围内按需读取，避免密集访问。
 - 全局 xiaohongshu-search 技能是本机独立配置。换电脑后需重新指定安装路径和专用浏览器会话。

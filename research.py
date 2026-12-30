@@ -15,6 +15,7 @@ def db(path):
     con.executescript("""
     CREATE TABLE IF NOT EXISTS notes(id TEXT PRIMARY KEY,title TEXT,author TEXT,uid TEXT,body TEXT DEFAULT '',comments TEXT DEFAULT '',ocr TEXT DEFAULT '',fetched TEXT);
     CREATE TABLE IF NOT EXISTS hits(topic TEXT,q TEXT,id TEXT,seen TEXT DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(topic,q,id));
+    CREATE TABLE IF NOT EXISTS routes(id TEXT PRIMARY KEY,q TEXT,ordering TEXT,depth INTEGER);
     CREATE TABLE IF NOT EXISTS marks(topic TEXT,id TEXT,state TEXT,memo TEXT,PRIMARY KEY(topic,id));
     CREATE TABLE IF NOT EXISTS pages(hash TEXT PRIMARY KEY,content TEXT);
     CREATE TABLE IF NOT EXISTS page_scores(hash TEXT PRIMARY KEY,scores TEXT NOT NULL);
@@ -38,8 +39,12 @@ def save(con,topic,q,card):
     return new
 
 def scan(con,ui,args,seek=None):
-    seen=set();added=0
-    for _ in range(args.scroll+1):
+    seen=set();added=0;stale=0;bottom=False
+    ordering=getattr(args,'sort',None) or 'default'
+    def done():
+        return not seek and ((added if args.new_only else len(seen))>=args.limit or len(seen)>=200)
+    for depth in range(args.scroll+1):
+        old=len(seen)
         for card in ui.cards():
             if args.term.startswith('author:'):card[3]=args.term[7:]
             nid=card[0]
@@ -47,19 +52,23 @@ def scan(con,ui,args,seek=None):
             seen.add(nid)
             if seek:
                 if nid==seek:
+                    args.scroll=depth
                     ui.open_card(nid)
                     return
                 continue
             with con:
                 new=save(con,args.topic,args.term,card)
+                con.execute("INSERT OR REPLACE INTO routes VALUES(?,?,?,?)",(nid,args.term,ordering,depth))
             added+=new
             if new or not args.new_only:print(nid,card[1],card[2],card[3])
-            if len(seen)>=args.limit:break
-        if not seek and len(seen)>=args.limit:break
-        if _<args.scroll:ui.scroll()
+            if done():break
+        stale=stale+1 if old==len(seen) else 0
+        if done() or depth==args.scroll:break
+        if stale>=3 and bottom:break
+        bottom=ui.scroll()
     if seek:raise RuntimeError("未在本轮找到目标，尝试原关键词或作者主页")
     if not seen:raise RuntimeError("没有可用笔记")
-    print(f"本轮 {len(seen)} 新增 {added} 已收录 {len(seen)-added}")
+    print(f"本轮 {len(seen)} 新增 {added} 已收录 {len(seen)-added} 滚动 {depth} 排序 {ordering}")
 
 LOW = 0.85
 CRITICAL = re.compile(r'[%％‰±×÷=≈≤≥∑√Σ]|\d[.,．]\d|[-−+＋－]\s*\d|\w\s*[/^*]\s*\w|\d\s*(?:bp|倍|万|亿|元|日|季度|年)',re.I)
@@ -131,15 +140,21 @@ def recognize(con,ui,limit):
 def fetch(con,a):
     if not valid(a.term):raise RuntimeError("需要笔记 ID")
     row=con.execute("SELECT * FROM notes WHERE id=?",(a.term,)).fetchone()
-    if row and row['fetched'] and not a.refresh and a.ocr<=len(json.loads(row['ocr'] or '[]')):
+    if row and row['fetched'] and not a.refresh and not a.replies and a.ocr<=len(json.loads(row['ocr'] or '[]')):
         print("本地缓存");return
     hit=con.execute("SELECT q FROM hits WHERE id=? ORDER BY seen DESC LIMIT 1",(a.term,)).fetchone()
-    q=a.query or (hit[0] if hit else '')
+    route=con.execute('SELECT * FROM routes WHERE id=?',(a.term,)).fetchone()
+    q=a.query or (route['q'] if route else hit[0] if hit else '')
+    if route and q==route['q']:
+        if a.sort is None:a.sort=route['ordering']
+        if not a.explicit_scroll:a.scroll=max(a.scroll,min(20,route['depth']+2))
     profile=q.startswith('author:') and valid(q[7:])
     with tab('https://www.xiaohongshu.com/user/profile/'+q[7:] if profile else HOME if q else HOME+'/'+a.term) as ui:
         if q:
             if profile:ui.wait("!!document.querySelector('section a.cover')")
-            else:ui.search(q)
+            else:
+                ui.search(q)
+                ui.sort(a.sort or 'default')
             scan(con,ui,a,a.term)
         else:ui.wait("!!document.querySelector('#detail-title,#detail-desc')")
         pages,hashes=recognize(con,ui,a.ocr) if a.ocr else ([],[])
@@ -154,17 +169,20 @@ def fetch(con,a):
             elif len(pages)<len(previous):
                 print("新结果页数较少且内容不一致，保留原缓存")
                 pages=[]
-        title,body,comments=ui.detail(a.comments)
+        title,body,comments=ui.detail(a.comments,a.replies)
+        if row and not comments and row['comments']:
+            print('本轮未加载评论，保留上次的评论缓存')
         if not ui.js("location.pathname.endsWith('/%s')"%a.term):raise RuntimeError('页面 ID 不匹配')
         if not title and not body and not ui.js("!!document.querySelector('.swiper-slide-active img')"):raise RuntimeError('正文未加载')
 
         with con:
             save(con,a.topic,q,[a.term,title,'',''])
-            con.execute("""UPDATE notes SET title=coalesce(nullif(?,''),title),body=?,comments=?,
+            con.execute("""UPDATE notes SET title=coalesce(nullif(?,''),title),body=?,comments=coalesce(nullif(?,''),comments),
                 ocr=coalesce(nullif(?,''),ocr),fetched=CURRENT_TIMESTAMP WHERE id=?""",
                 (clean(title),clean(body),clean('\n'.join(comments)),json.dumps(pages,ensure_ascii=False) if any(pages) else '',a.term))
             if any(pages):
                 con.execute("INSERT OR REPLACE INTO note_scores VALUES(?,?)",(a.term,json.dumps(hashes)))
+            if q:con.execute("INSERT OR REPLACE INTO routes VALUES(?,?,?,?)",(a.term,q,a.sort or 'default',a.scroll))
             index(con,a.term)
         print(f"正文 {len(body)} 字，已加载评论 {len(comments)} 条，OCR {captured} 页")
 
@@ -191,13 +209,19 @@ def main():
     p.add_argument('term',nargs='?',default='')
     p.add_argument('--topic',default='default')
     p.add_argument('--review-only',action='store_true',help='read/show 仅输出 OCR 待核对内容')
+    p.add_argument('--sort',choices=['default','latest','likes','comments','saves'])
+    p.add_argument('--replies',type=int,choices=range(6),default=0,help='最多展开几次折叠回复')
     p.add_argument('--query');p.add_argument('--author')
     p.add_argument('--state',choices=['读过','跟进','已验证','跳过'],default='读过')
     p.add_argument('--memo',default='')
     for name in ['new-only','refresh','unread','topic-only']:p.add_argument('--'+name,action='store_true')
-    for name,default,cap in [('scroll',4,20),('limit',40,200),('comments',12,60),('ocr',0,30)]:
+    for name,default,cap in [('scroll',None,20),('limit',40,200),('comments',12,60),('ocr',0,30)]:
         p.add_argument('--'+name,type=int,default=default,metavar='N')
     a=p.parse_args()
+    a.explicit_scroll=a.scroll is not None
+    if a.scroll is None:a.scroll=10 if a.new_only else 4
+    if a.sort and a.cmd not in ('search','read'):p.error('仅 search/read 支持排序')
+    if a.replies and a.cmd!='read':p.error('仅 read 支持展开回复')
     if not (1<=a.limit<=200 and 0<=a.scroll<=20 and 0<=a.comments<=60 and 0<=a.ocr<=30):p.error('范围超限')
     folder=Path(os.getenv('XHS_DATA',Path(__file__).parent/'data'))
     folder.mkdir(parents=True,exist_ok=True)
@@ -209,7 +233,9 @@ def main():
             if author:
                 a.term='author:'+a.term
                 ui.wait("!!document.querySelector('section a.cover')")
-            else:ui.search(a.term)
+            else:
+                ui.search(a.term)
+                ui.sort(a.sort or 'default')
             scan(con,ui,a)
     elif a.cmd=='local':local(con,a)
     elif a.cmd=='authors':

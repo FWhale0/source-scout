@@ -75,3 +75,39 @@ class OCRTest(unittest.TestCase):
             show_ocr(con,dict(id="id",ocr=json.dumps(pages)),True)
         self.assertIn("低分 0.6100",buf.getvalue())
         con.close()
+
+class DiscoveryTest(unittest.TestCase):
+    def test_new_limit_and_route(self):
+        con=db(':memory:')
+        old=['a'*24,'old','','']
+        new=['b'*24,'new','','']
+        save(con,'old','old',old)
+        pages=iter([[old],[old,new]])
+        ui=SimpleNamespace(cards=lambda:next(pages),scroll=lambda:False)
+        a=SimpleNamespace(topic='test',term='term',sort='latest',limit=1,new_only=True,scroll=1)
+        buf=io.StringIO()
+        with contextlib.redirect_stdout(buf):scan(con,ui,a)
+        self.assertIn(new[0],buf.getvalue())
+        self.assertNotIn(old[0],buf.getvalue())
+        route=con.execute('select ordering,depth from routes where id=?',(new[0],)).fetchone()
+        self.assertEqual(tuple(route),('latest',1))
+        con.close()
+
+    def test_stop_at_bottom(self):
+        con=db(':memory:')
+        scrolls=[]
+        ui=SimpleNamespace(cards=lambda:[['a'*24,'title','','']],scroll=lambda:scrolls.append(1) or True)
+        a=SimpleNamespace(topic='test',term='term',limit=10,new_only=True,scroll=20)
+        with contextlib.redirect_stdout(io.StringIO()):scan(con,ui,a)
+        self.assertEqual(len(scrolls),3)
+        con.close()
+
+    def test_seek_no_new_records(self):
+        con=db(':memory:')
+        opened=[]
+        ui=SimpleNamespace(cards=lambda:[['a'*24,'title','','']],open_card=opened.append)
+        a=SimpleNamespace(term='term',scroll=0)
+        scan(con,ui,a,'a'*24)
+        self.assertEqual(opened,['a'*24])
+        self.assertEqual(con.execute('SELECT count(*) FROM notes').fetchone()[0],0)
+        con.close()
