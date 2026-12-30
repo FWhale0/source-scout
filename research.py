@@ -1,0 +1,164 @@
+"""Local research index. Only normalized IDs and visible text are stored."""
+import argparse, hashlib, json, os, re, sqlite3, sys
+from pathlib import Path
+from browser import tab, HOME
+
+def valid(s):
+    return bool(re.fullmatch('[a-zA-Z0-9]{16,40}',s or ''))
+
+def clean(s):
+    return re.sub(r'https?://[^\s]+',lambda m:m[0].split('?')[0],s or '')
+
+def db(path):
+    con=sqlite3.connect(path,timeout=10)
+    con.row_factory=sqlite3.Row
+    con.executescript("""
+    CREATE TABLE IF NOT EXISTS notes(id TEXT PRIMARY KEY,title TEXT,author TEXT,uid TEXT,body TEXT DEFAULT '',comments TEXT DEFAULT '',ocr TEXT DEFAULT '',fetched TEXT);
+    CREATE TABLE IF NOT EXISTS hits(topic TEXT,q TEXT,id TEXT,seen TEXT DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(topic,q,id));
+    CREATE TABLE IF NOT EXISTS marks(topic TEXT,id TEXT,state TEXT,memo TEXT,PRIMARY KEY(topic,id));
+    CREATE TABLE IF NOT EXISTS pages(hash TEXT PRIMARY KEY,content TEXT);
+    CREATE VIRTUAL TABLE IF NOT EXISTS idx USING fts5(id UNINDEXED,content,tokenize='trigram');
+    """)
+    return con
+
+def index(con,nid):
+    r=con.execute("SELECT * FROM notes WHERE id=?",(nid,)).fetchone()
+    con.execute("DELETE FROM idx WHERE id=?",(nid,))
+    con.execute("INSERT INTO idx VALUES(?,?)",(nid,' '.join(r[k] for k in ('title','author','body','comments','ocr'))))
+
+def save(con,topic,q,card):
+    nid,title,author,uid=card
+    new=con.execute("INSERT OR IGNORE INTO notes(id,title,author,uid) VALUES(?,?,?,?)",
+                    (nid,clean(title),clean(author),uid if valid(uid) else '')).rowcount
+    if uid and uid!=nid and valid(uid):con.execute('UPDATE notes SET uid=? WHERE id=? AND (uid=id OR length(uid)=0)',(uid,nid))
+    if new:index(con,nid)
+    con.execute("INSERT OR IGNORE INTO hits(topic,q,id) VALUES(?,?,?)",(topic,q,nid))
+    return new
+
+def scan(con,ui,args,seek=None):
+    seen=set();added=0
+    for _ in range(args.scroll+1):
+        for card in ui.cards():
+            if args.term.startswith('author:'):card[3]=args.term[7:]
+            nid=card[0]
+            if not valid(nid) or nid in seen:continue
+            seen.add(nid)
+            if seek:
+                if nid==seek:
+                    ui.open_card(nid)
+                    return
+                continue
+            with con:
+                new=save(con,args.topic,args.term,card)
+            added+=new
+            if new or not args.new_only:print(nid,card[1],card[2],card[3])
+            if len(seen)>=args.limit:break
+        if not seek and len(seen)>=args.limit:break
+        if _<args.scroll:ui.scroll()
+    if seek:raise RuntimeError("未在本轮找到目标，尝试原关键词或作者主页")
+    if not seen:raise RuntimeError("没有可用笔记")
+    print(f"本轮 {len(seen)} 新增 {added} 已收录 {len(seen)-added}")
+
+def recognize(con,ui,limit):
+    engine=None;pages=[];seen=set()
+    for data in ui.slides(limit):
+        key=hashlib.sha256(data).hexdigest()
+        if key in seen:break
+        seen.add(key)
+        cached=con.execute("SELECT content FROM pages WHERE hash=?",(key,)).fetchone()
+        if cached and cached[0]:content=cached[0]
+        else:
+            if not engine:
+                from rapidocr_onnxruntime import RapidOCR
+                engine=RapidOCR(intra_op_num_threads=3,inter_op_num_threads=1)
+            content=clean('\n'.join(row[1] for row in engine(data)[0] or []))
+            with con:con.execute('INSERT OR REPLACE INTO pages VALUES(?,?)',(key,content))
+        pages.append(content)
+    return pages
+
+def fetch(con,a):
+    if not valid(a.term):raise RuntimeError("需要笔记 ID")
+    row=con.execute("SELECT * FROM notes WHERE id=?",(a.term,)).fetchone()
+    if row and row['fetched'] and not a.refresh and a.ocr<=len(json.loads(row['ocr'] or '[]')):
+        print("本地缓存");return
+    hit=con.execute("SELECT q FROM hits WHERE id=? ORDER BY seen DESC LIMIT 1",(a.term,)).fetchone()
+    q=a.query or (hit[0] if hit else '')
+    profile=q.startswith('author:') and valid(q[7:])
+    with tab('https://www.xiaohongshu.com/user/profile/'+q[7:] if profile else HOME if q else HOME+'/'+a.term) as ui:
+        if q:
+            if profile:ui.wait("!!document.querySelector('section a.cover')")
+            else:ui.search(q)
+            scan(con,ui,a,a.term)
+        else:ui.wait("!!document.querySelector('#detail-title,#detail-desc')")
+        pages=recognize(con,ui,a.ocr) if a.ocr else []
+        if a.ocr and not any(pages):print("OCR 未读出文字，需人工复核")
+        if row and not a.refresh and len(pages)<len(json.loads(row["ocr"] or "[]")):pages=[]
+        title,body,comments=ui.detail(a.comments)
+        if not ui.js("location.pathname.endsWith('/%s')"%a.term):raise RuntimeError('页面 ID 不匹配')
+        if not title and not body and not ui.js("!!document.querySelector('.swiper-slide-active img')"):raise RuntimeError('正文未加载')
+
+        with con:
+            save(con,a.topic,q,[a.term,title,'',''])
+            con.execute("""UPDATE notes SET title=coalesce(nullif(?,''),title),body=?,comments=?,
+                ocr=coalesce(nullif(?,''),ocr),fetched=CURRENT_TIMESTAMP WHERE id=?""",
+                (clean(title),clean(body),clean('\n'.join(comments)),json.dumps(pages,ensure_ascii=False) if any(pages) else '',a.term))
+            index(con,a.term)
+        print(f"正文 {len(body)} 字，已加载评论 {len(comments)} 条，OCR {len(pages)} 页")
+
+def local(con,a):
+    sql="""SELECT n.id,n.title,n.author,n.uid,n.fetched,coalesce(m.state,'未标记') state,m.memo
+         FROM notes n LEFT JOIN marks m ON n.id=m.id AND m.topic=? WHERE """
+    params=[a.topic]
+    if len(a.term)>=3:
+        sql+="n.id IN (SELECT id FROM idx WHERE idx MATCH ?)"
+        params.append('"'+a.term.replace('"','""')+'"')
+    else:
+        sql+="n.id IN (SELECT id FROM idx WHERE instr(lower(content),lower(?))>0)"
+        params.append(a.term)
+    if a.unread:sql+=" AND m.state IS NULL"
+    if a.author:sql+=" AND n.uid=?";params.append(a.author)
+    if a.topic_only:
+        sql+=" AND EXISTS(SELECT 1 FROM hits WHERE id=n.id AND topic=?)";params.append(a.topic)
+    for r in con.execute(sql+" ORDER BY n.rowid DESC LIMIT ?",[*params,a.limit]):
+        print(r['id'],r['title'],r['author'],r['state'],r['memo'] or '')
+
+def main():
+    p=argparse.ArgumentParser()
+    p.add_argument('cmd',choices=['search','author','read','local','mark','show','authors'])
+    p.add_argument('term',nargs='?',default='')
+    p.add_argument('--topic',default='default')
+    p.add_argument('--query');p.add_argument('--author')
+    p.add_argument('--state',choices=['读过','跟进','已验证','跳过'],default='读过')
+    p.add_argument('--memo',default='')
+    for name in ['new-only','refresh','unread','topic-only']:p.add_argument('--'+name,action='store_true')
+    for name,default,cap in [('scroll',4,20),('limit',40,200),('comments',12,60),('ocr',0,30)]:
+        p.add_argument('--'+name,type=int,default=default,metavar='N')
+    a=p.parse_args()
+    if not (1<=a.limit<=200 and 0<=a.scroll<=20 and 0<=a.comments<=60 and 0<=a.ocr<=30):p.error('范围超限')
+    folder=Path(os.getenv('XHS_DATA',Path(__file__).parent/'data'))
+    folder.mkdir(parents=True,exist_ok=True)
+    con=db(folder/'notes.sqlite')
+    if a.cmd in ('search','author'):
+        author=a.cmd=='author'
+        if not a.term.strip() or (author and not valid(a.term)):p.error('请输入关键词或有效作者 ID')
+        with tab('https://www.xiaohongshu.com/user/profile/'+a.term if author else HOME) as ui:
+            if author:
+                a.term='author:'+a.term
+                ui.wait("!!document.querySelector('section a.cover')")
+            else:ui.search(a.term)
+            scan(con,ui,a)
+    elif a.cmd=='local':local(con,a)
+    elif a.cmd=='authors':
+        for r in con.execute("SELECT uid,author,count(*) FROM notes WHERE uid!='' GROUP BY uid ORDER BY count(*) DESC LIMIT ?",(a.limit,)):print(*r)
+    else:
+        if a.cmd=='read':fetch(con,a)
+        r=con.execute("SELECT * FROM notes WHERE id=?",(a.term,)).fetchone()
+        if not r:raise RuntimeError('未收录')
+        if a.cmd=='mark':
+            with con:con.execute("INSERT OR REPLACE INTO marks VALUES(?,?,?,?)",(a.topic,a.term,a.state,clean(a.memo)))
+        else:
+            print(HOME+'/'+a.term,r['title'],'缓存时间 UTC',r['fetched'] or '仅标题')
+            print('【正文】',r['body'],'【已加载评论】',r['comments'],sep='\n')
+            for i,page in enumerate(json.loads(r['ocr'] or '[]'),1):print(f'【OCR {i}】',page)
+    con.close()
+if __name__=='__main__':main()
