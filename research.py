@@ -17,6 +17,8 @@ def db(path):
     CREATE TABLE IF NOT EXISTS hits(topic TEXT,q TEXT,id TEXT,seen TEXT DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(topic,q,id));
     CREATE TABLE IF NOT EXISTS marks(topic TEXT,id TEXT,state TEXT,memo TEXT,PRIMARY KEY(topic,id));
     CREATE TABLE IF NOT EXISTS pages(hash TEXT PRIMARY KEY,content TEXT);
+    CREATE TABLE IF NOT EXISTS page_scores(hash TEXT PRIMARY KEY,scores TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS note_scores(id TEXT PRIMARY KEY,hashes TEXT NOT NULL);
     CREATE VIRTUAL TABLE IF NOT EXISTS idx USING fts5(id UNINDEXED,content,tokenize='trigram');
     """)
     return con
@@ -59,22 +61,72 @@ def scan(con,ui,args,seek=None):
     if not seen:raise RuntimeError("没有可用笔记")
     print(f"本轮 {len(seen)} 新增 {added} 已收录 {len(seen)-added}")
 
+LOW = 0.85
+CRITICAL = re.compile(r'[%％‰±×÷=≈≤≥∑√Σ]|\d[.,．]\d|[-−+＋－]\s*\d|\w\s*[/^*]\s*\w|\d\s*(?:bp|倍|万|亿|元|日|季度|年)',re.I)
+
+
+def review_page(text, scores=None, only=False):
+    """Scores describe recognized lines only. Never infer confidence for legacy data."""
+    lines=text.splitlines()
+    known=bool(scores) and len(scores)==len(lines)
+    summary=f'平均分 {sum(scores)/len(scores):.2f}' if known else '未评分'
+    flags=[]
+    if not text.strip():flags.append('未识别到文字')
+    elif len(text.strip())<40:flags.append('文字少，检查漏识别')
+    if not known and lines:flags.append('需核对原图')
+    output=[]
+    low=critical=0
+    for i,line in enumerate(lines):
+        tags=[]
+        if known and scores[i]<LOW:
+            tags.append(f'低分 {scores[i]:.4f}')
+            low+=1
+        if CRITICAL.search(line):
+            tags.append('数值或公式')
+            critical+=1
+        if tags or not only:
+            output.append((f'行{i+1} [{"/".join(tags)}] ' if tags else '')+line)
+    if low:flags.append(f'{low}行低分')
+    if critical:flags.append(f'{critical}行数值或公式')
+    if only and not output and flags:output=lines[:2]
+    return summary,flags,output
+
+
+def show_ocr(con,row,only=False):
+    record=con.execute('SELECT hashes FROM note_scores WHERE id=?',(row['id'],)).fetchone()
+    hashes=json.loads(record[0]) if record else []
+    for i,text in enumerate(json.loads(row['ocr'] or '[]')):
+        cached=None
+        if i<len(hashes):
+            cached=con.execute('SELECT scores FROM page_scores JOIN pages USING(hash) WHERE hash=? AND content=?',(hashes[i],text)).fetchone()
+        summary,flags,lines=review_page(text,json.loads(cached[0]) if cached else None,only)
+        if only and not flags:continue
+        print(f'【OCR {i+1}】',summary,' · '.join(flags))
+        if lines:print('\n'.join(lines))
+
+
 def recognize(con,ui,limit):
-    engine=None;pages=[];seen=set()
+    engine=None
+    pages=[];hashes=[]
     for data in ui.slides(limit):
         key=hashlib.sha256(data).hexdigest()
-        if key in seen:break
-        seen.add(key)
-        cached=con.execute("SELECT content FROM pages WHERE hash=?",(key,)).fetchone()
+        if key in hashes:break
+        hashes.append(key)
+        cached=con.execute('SELECT content FROM pages JOIN page_scores USING(hash) WHERE hash=?',(key,)).fetchone()
         if cached and cached[0]:content=cached[0]
         else:
             if not engine:
                 from rapidocr_onnxruntime import RapidOCR
                 engine=RapidOCR(intra_op_num_threads=3,inter_op_num_threads=1)
-            content=clean('\n'.join(row[1] for row in engine(data)[0] or []))
-            with con:con.execute('INSERT OR REPLACE INTO pages VALUES(?,?)',(key,content))
+            rows=engine(data)[0] or []
+            content=clean('\n'.join(row[1] for row in rows))
+            scores=[float(row[2]) for row in rows]
+            with con:
+                con.execute('INSERT OR REPLACE INTO pages VALUES(?,?)',(key,content))
+                con.execute('INSERT OR REPLACE INTO page_scores VALUES(?,?)',(key,json.dumps(scores)))
         pages.append(content)
-    return pages
+    return pages,hashes
+
 
 def fetch(con,a):
     if not valid(a.term):raise RuntimeError("需要笔记 ID")
@@ -90,9 +142,18 @@ def fetch(con,a):
             else:ui.search(q)
             scan(con,ui,a,a.term)
         else:ui.wait("!!document.querySelector('#detail-title,#detail-desc')")
-        pages=recognize(con,ui,a.ocr) if a.ocr else []
+        pages,hashes=recognize(con,ui,a.ocr) if a.ocr else ([],[])
         if a.ocr and not any(pages):print("OCR 未读出文字，需人工复核")
-        if row and not a.refresh and len(pages)<len(json.loads(row["ocr"] or "[]")):pages=[]
+        captured=len(pages)
+        if row and pages:
+            previous=json.loads(row["ocr"] or "[]")
+            if len(pages)<len(previous) and pages==previous[:len(pages)]:
+                old=con.execute("SELECT hashes FROM note_scores WHERE id=?",(a.term,)).fetchone()
+                if old:hashes.extend(json.loads(old[0])[len(pages):])
+                pages=previous
+            elif len(pages)<len(previous):
+                print("新结果页数较少且内容不一致，保留原缓存")
+                pages=[]
         title,body,comments=ui.detail(a.comments)
         if not ui.js("location.pathname.endsWith('/%s')"%a.term):raise RuntimeError('页面 ID 不匹配')
         if not title and not body and not ui.js("!!document.querySelector('.swiper-slide-active img')"):raise RuntimeError('正文未加载')
@@ -102,8 +163,10 @@ def fetch(con,a):
             con.execute("""UPDATE notes SET title=coalesce(nullif(?,''),title),body=?,comments=?,
                 ocr=coalesce(nullif(?,''),ocr),fetched=CURRENT_TIMESTAMP WHERE id=?""",
                 (clean(title),clean(body),clean('\n'.join(comments)),json.dumps(pages,ensure_ascii=False) if any(pages) else '',a.term))
+            if any(pages):
+                con.execute("INSERT OR REPLACE INTO note_scores VALUES(?,?)",(a.term,json.dumps(hashes)))
             index(con,a.term)
-        print(f"正文 {len(body)} 字，已加载评论 {len(comments)} 条，OCR {len(pages)} 页")
+        print(f"正文 {len(body)} 字，已加载评论 {len(comments)} 条，OCR {captured} 页")
 
 def local(con,a):
     sql="""SELECT n.id,n.title,n.author,n.uid,n.fetched,coalesce(m.state,'未标记') state,m.memo
@@ -127,6 +190,7 @@ def main():
     p.add_argument('cmd',choices=['search','author','read','local','mark','show','authors'])
     p.add_argument('term',nargs='?',default='')
     p.add_argument('--topic',default='default')
+    p.add_argument('--review-only',action='store_true',help='read/show 仅输出 OCR 待核对内容')
     p.add_argument('--query');p.add_argument('--author')
     p.add_argument('--state',choices=['读过','跟进','已验证','跳过'],default='读过')
     p.add_argument('--memo',default='')
@@ -158,7 +222,8 @@ def main():
             with con:con.execute("INSERT OR REPLACE INTO marks VALUES(?,?,?,?)",(a.topic,a.term,a.state,clean(a.memo)))
         else:
             print(HOME+'/'+a.term,r['title'],'缓存时间 UTC',r['fetched'] or '仅标题')
-            print('【正文】',r['body'],'【已加载评论】',r['comments'],sep='\n')
-            for i,page in enumerate(json.loads(r['ocr'] or '[]'),1):print(f'【OCR {i}】',page)
+            if not a.review_only:
+                print('【正文】',r['body'],'【已加载评论】',r['comments'],sep='\n')
+            show_ocr(con,r,a.review_only)
     con.close()
 if __name__=='__main__':main()

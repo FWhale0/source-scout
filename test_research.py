@@ -41,3 +41,37 @@ class IndexTest(unittest.TestCase):
     def test_clean(self):
         self.assertFalse(valid('../path'))
         self.assertEqual(clean('https://example.com/a?xsec_token=x'),'https://example.com/a')
+
+class OCRTest(unittest.TestCase):
+    def test_high_score_numbers(self):
+        from research import review_page
+        _,flags,lines=review_page("普通行\n收益率 7.8%\nY=X+1",[.99,.99,.99],True)
+        self.assertEqual(len(lines),2)
+        self.assertIn("数值或公式",lines[0])
+
+    def test_low_and_empty(self):
+        from research import review_page
+        _,_,lines=review_page("普通行\n可疑行",[.99,.8499],True)
+        self.assertEqual(lines,["行2 [低分 0.8499] 可疑行"])
+        self.assertIn("未识别到文字",review_page("",[])[1])
+
+    def test_old_cache(self):
+        from research import review_page
+        self.assertEqual(review_page("旧文本")[0],"未评分")
+        self.assertEqual(review_page("第一行\n第二行",[.99])[0],"未评分")
+
+    def test_cached_scores(self):
+        from research import recognize,show_ocr
+        import hashlib,json
+        con=db(":memory:")
+        key=hashlib.sha256(b"page").hexdigest()
+        con.execute("INSERT INTO pages VALUES(?,?)",(key,"测试"))
+        con.execute("INSERT INTO page_scores VALUES(?,?)",(key,"[0.61]"))
+        pages,hashes=recognize(con,SimpleNamespace(slides=lambda n:[b"page",b"page"]),2)
+        self.assertEqual(pages,["测试"])
+        con.execute("INSERT INTO note_scores VALUES(?,?)",("id",json.dumps(hashes)))
+        buf=io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            show_ocr(con,dict(id="id",ocr=json.dumps(pages)),True)
+        self.assertIn("低分 0.6100",buf.getvalue())
+        con.close()
