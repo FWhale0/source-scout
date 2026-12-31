@@ -49,6 +49,9 @@ def session(folder,login=False,offline=False):
             if offline:browser.close()
 
 def check(page):
+    intro=page.locator("body").inner_text()[:300]
+    if "暂时限制本次访问" in intro or "您当前请求存在异常" in intro:
+        raise RuntimeError("知乎暂时限制本次访问，已停止读取，请稍后在专用浏览器检查")
     if urlsplit(page.url).hostname not in ("www.zhihu.com","zhuanlan.zhihu.com"):
         raise RuntimeError("知乎跳转到其他站点，已停止")
     if ("安全验证" in page.title() or "/signin" in page.url or

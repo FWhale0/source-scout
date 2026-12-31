@@ -88,3 +88,11 @@ class Pages(unittest.TestCase):
                 self.assertIn('15',pages[0])
                 con.close()
             browser.close()
+
+class AccessTest(unittest.TestCase):
+    def test_access_restricted(self):
+        from unittest.mock import Mock
+        page=Mock()
+        page.locator.return_value.inner_text.return_value='{"error":{"message":"您当前请求存在异常，暂时限制本次访问。"}}'
+        with self.assertRaisesRegex(RuntimeError,'知乎暂时限制'):
+            zhihu.check(page)
