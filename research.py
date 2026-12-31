@@ -2,6 +2,7 @@
 import argparse, hashlib, json, os, re, sqlite3, sys
 from pathlib import Path
 from browser import tab, HOME
+import zhihu
 
 def valid(s):
     return bool(re.fullmatch('[a-zA-Z0-9]{16,40}',s or ''))
@@ -186,6 +187,34 @@ def fetch(con,a):
             index(con,a.term)
         print(f"正文 {len(body)} 字，已加载评论 {len(comments)} 条，OCR {captured} 页")
 
+def zh_fetch(con,a,folder):
+    row=con.execute('SELECT * FROM notes WHERE id=?',(a.term,)).fetchone()
+    if row and row['fetched'] and not a.refresh and not a.html and a.ocr<=len(json.loads(row['ocr'] or '[]')):
+        print("本地缓存")
+        return
+    with zhihu.session(folder,offline=bool(a.html)) as page:
+        if a.html:
+            zhihu.load_html(page,a.html,a.term)
+        else:
+            zhihu.navigate(page,zhihu.link(a.term))
+            if zhihu.normalize(page.url)!=a.term:raise RuntimeError('知乎页面 ID 不匹配')
+        root,body,title,author=zhihu.extract(page,a.term)
+        content=clean(body.inner_text())
+        pages,hashes=recognize(con,zhihu.Images(page,body),a.ocr) if a.ocr else ([],[])
+        comments=zhihu.comments(page,root,a.comments,bool(a.html))
+        with con:
+            save(con,a.topic,'zhihu:html' if a.html else 'zhihu:read',[a.term,title,author,''])
+            con.execute("""UPDATE notes SET title=?, author=coalesce(nullif(?,''),author),
+                body=?,comments=coalesce(nullif(?,''),comments),fetched=CURRENT_TIMESTAMP WHERE id=?""",
+                (clean(title),clean(author),content,clean(chr(10).join(comments)),a.term))
+            if any(pages) and (not row or len(pages)>=len(json.loads(row['ocr'] or '[]'))):
+                con.execute('UPDATE notes SET ocr=? WHERE id=?',(json.dumps(pages,ensure_ascii=False),a.term))
+                con.execute('INSERT OR REPLACE INTO note_scores VALUES(?,?)',(a.term,json.dumps(hashes)))
+            index(con,a.term)
+        print(f"知乎正文 {len(content)} 字，读到评论 {len(comments)} 条，OCR {len(pages)} 页")
+        if not comments and row and row['comments']:print('保留上次评论缓存')
+
+
 def local(con,a):
     sql="""SELECT n.id,n.title,n.author,n.uid,n.fetched,coalesce(m.state,'未标记') state,m.memo
          FROM notes n LEFT JOIN marks m ON n.id=m.id AND m.topic=? WHERE """
@@ -196,6 +225,8 @@ def local(con,a):
     else:
         sql+="n.id IN (SELECT id FROM idx WHERE instr(lower(content),lower(?))>0)"
         params.append(a.term)
+    if getattr(a,'source',None)=='zhihu':sql+=" AND n.id LIKE 'zh:%'"
+    if getattr(a,'source',None)=='xhs':sql+=" AND n.id NOT LIKE 'zh:%'"
     if a.unread:sql+=" AND m.state IS NULL"
     if a.author:sql+=" AND n.uid=?";params.append(a.author)
     if a.topic_only:
@@ -205,9 +236,11 @@ def local(con,a):
 
 def main():
     p=argparse.ArgumentParser()
-    p.add_argument('cmd',choices=['search','author','read','local','mark','show','authors'])
+    p.add_argument('cmd',choices=['login','search','author','read','local','mark','show','authors'])
     p.add_argument('term',nargs='?',default='')
-    p.add_argument('--topic',default='default')
+    p.add_argument('--source',choices=['xhs','zhihu'])
+    p.add_argument('--html',type=Path,help='离线导入已保存的知乎 HTML')
+    p.add_argument('--topic' ,default='default')
     p.add_argument('--review-only',action='store_true',help='read/show 仅输出 OCR 待核对内容')
     p.add_argument('--sort',choices=['default','latest','likes','comments','saves'])
     p.add_argument('--replies',type=int,choices=range(6),default=0,help='最多展开几次折叠回复')
@@ -226,7 +259,26 @@ def main():
     folder=Path(os.getenv('XHS_DATA',Path(__file__).parent/'data'))
     folder.mkdir(parents=True,exist_ok=True)
     con=db(folder/'notes.sqlite')
-    if a.cmd in ('search','author'):
+    if a.cmd in ('read','show','mark') and (a.source=='zhihu' or a.term.startswith(('zh:','https://'))):
+        try:a.term=zhihu.normalize(a.term)
+        except ValueError as exc:p.error(str(exc))
+        if a.source=='xhs':p.error('来源与 ID 不匹配')
+        a.source='zhihu'
+    if a.html and (a.cmd!='read' or a.source!='zhihu' or a.ocr):p.error('离线 HTML 仅适用于知乎 read，不加载外部图片')
+    if a.cmd=='login' and a.source!='zhihu':p.error('请使用 login --source zhihu')
+    if a.source=='zhihu' and (a.cmd in ('author','authors') or a.replies or a.sort or a.query):
+        p.error('知乎暂不支持作者追踪、回复展开或排序覆盖')
+    if a.cmd=='login':
+        with zhihu.session(folder,login=True) as page:
+            page.goto(zhihu.BASE,wait_until='domcontentloaded')
+            print('请在独立 Edge 窗口内登录，完成后关闭该标签。',flush=True)
+            page.wait_for_event('close',timeout=0)
+    elif a.cmd=='search' and a.source=='zhihu':
+        if not a.term.strip():p.error('缺少关键词')
+        def store(card):
+            with con:return save(con,a.topic,'zhihu:'+a.term,card)
+        with zhihu.session(folder) as page:zhihu.search(page,a,store)
+    elif a.cmd in ('search','author'):
         author=a.cmd=='author'
         if not a.term.strip() or (author and not valid(a.term)):p.error('请输入关键词或有效作者 ID')
         with tab('https://www.xiaohongshu.com/user/profile/'+a.term if author else HOME) as ui:
@@ -241,15 +293,23 @@ def main():
     elif a.cmd=='authors':
         for r in con.execute("SELECT uid,author,count(*) FROM notes WHERE uid!='' GROUP BY uid ORDER BY count(*) DESC LIMIT ?",(a.limit,)):print(*r)
     else:
-        if a.cmd=='read':fetch(con,a)
+        if a.cmd=='read':
+            if a.source=='zhihu':zh_fetch(con,a,folder)
+            else:fetch(con,a)
         r=con.execute("SELECT * FROM notes WHERE id=?",(a.term,)).fetchone()
         if not r:raise RuntimeError('未收录')
         if a.cmd=='mark':
             with con:con.execute("INSERT OR REPLACE INTO marks VALUES(?,?,?,?)",(a.topic,a.term,a.state,clean(a.memo)))
         else:
-            print(HOME+'/'+a.term,r['title'],'缓存时间 UTC',r['fetched'] or '仅标题')
+            print(zhihu.link(a.term) if a.source=='zhihu' else HOME+'/'+a.term,r['title'],'缓存时间 UTC',r['fetched'] or '仅标题')
             if not a.review_only:
                 print('【正文】',r['body'],'【已加载评论】',r['comments'],sep='\n')
             show_ocr(con,r,a.review_only)
     con.close()
-if __name__=='__main__':main()
+def cli():
+    try:
+        main()
+    except (RuntimeError, ValueError, FileNotFoundError) as exc:
+        sys.exit(str(exc))
+
+if __name__=='__main__':cli()

@@ -52,3 +52,22 @@ browser.py 负责页面操作，research.py 管理 CLI、SQLite、OCR。页面�
 默认保留原文，显示每页行置信度算术平均值，标出低于 0.85 的行。短页（少于 40 字）提示检查漏识别。百分比、小数、部分带单位数字和公式符号独立提示，不受分数影响。阈值为初筛经验值，分数不是识别正确率。图表、缺失的负号或未识别的行可能无法发现。
 
 --review-only 仅列出待核对内容，未评分或文字少且无命中时显示前两行。旧缓存没有分数，可用 read 笔记ID --refresh --ocr 5 补采，页数按原笔记设置。分数与文字分开存放，全文索引不包含提示。原始截图不落盘。
+
+## 知乎浏览器入口（实验版）
+
+安装 Edge，在项目虚拟环境运行以下命令。登录可直接双击 zhihu-login.cmd，手动完成后关闭浏览器窗口。使用单独的 data/zhihu-profile，仅保存在本机，勿上传或复制浏览器资料。正在登录时不要同时发起搜索。
+
+    .venv/Scripts/python.exe -m pip install -e ".[zhihu,ocr]"
+    $x = (Resolve-Path .venv/Scripts/xhs.exe).Path
+    & $x login --source zhihu
+    & $x search "ROE 稳定性" --source zhihu --topic quant --limit 15 --scroll 4
+    & $x read zh:q:问题数字ID:a:回答数字ID --topic quant --comments 10 --ocr 2
+    & $x read https://zhuanlan.zhihu.com/p/2069112363299746742 --topic quant
+    & $x local "稳定性" --source zhihu
+    & $x show zh:p:2069112363299746742
+    & $x mark zh:p:2069112363299746742 --topic quant --state 跟进
+    & $x read https://zhuanlan.zhihu.com/p/2069112363299746742 --html .\article.html
+
+search 默认仍搜小红书，local 默认跨来源。知乎搜索使用网页默认顺序，仅收录带单条回答或专栏链接的卡片，不将问题页当作回答。read 可用规范链接或带 zh: 前缀的 ID。评论仅尝试展开已显示的评论入口，未加载时不代表没有评论。OCR 只对正文中能正常显示的图片截图。站内排序、作者动态和二级评论展开暂未实现。网页限制、折叠或登录失效时请检查可见页面，不保证全文完整。访问过的正文默认走缓存，--refresh 可更新。
+
+离线输入仅支持本机保存的 UTF-8 HTML，必须有匹配的 canonical 链接和已渲染的正文结构。离线模式禁用页面脚本并拦截外部请求，不读取外链图片。仅导入可信公开页面。该功能无需知乎开发者密钥，不调用付费接口。
