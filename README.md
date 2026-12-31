@@ -71,3 +71,21 @@ browser.py 负责页面操作，research.py 管理 CLI、SQLite、OCR。页面�
 search 默认仍搜小红书，local 默认跨来源。知乎搜索使用网页默认顺序，仅收录带单条回答或专栏链接的卡片，不将问题页当作回答。read 可用规范链接或带 zh: 前缀的 ID。评论仅尝试展开已显示的评论入口，未加载时不代表没有评论。OCR 只对正文中能正常显示的图片截图。站内排序、作者动态和二级评论展开暂未实现。网页限制、折叠或登录失效时请检查可见页面，不保证全文完整。访问过的正文默认走缓存，--refresh 可更新。
 
 离线输入仅支持本机保存的 UTF-8 HTML，必须有匹配的 canonical 链接和已渲染的正文结构。离线模式禁用页面脚本并拦截外部请求，不读取外链图片。仅导入可信公开页面。该功能无需知乎开发者密钥，不调用付费接口。
+
+## GitHub 与知乎官方搜索
+
+在项目虚拟环境中运行。升级已有安装后执行 `python -m pip install --no-deps -e .`。
+
+```powershell
+xhs search "ROE 稳定性 因子 in:readme" --source github --topic source_eval --limit 10 --preview 100
+xhs read gh:wifaquant/hs300
+xhs search "repo:microsoft/qlib factor" --source github --issues --limit 5
+xhs read gh:microsoft/qlib/issues/2379 --comments 5
+xhs local "_group_return" --source github
+xhs search "ROE 稳定性 因子" --source zhihu-api --ask-secret --topic source_eval --limit 10 --preview 100
+xhs show zh:p:595717883
+```
+
+GitHub 使用匿名公开接口，受 IP 额度限制。仓库可按 --sort stars 排序，Issues 可按 --sort comments 排序。仓库 read 保存 README，Issue read 保存正文及指定数量的首批评论。更新缓存用 --refresh。搜索 in:readme 只定位仓库，需 read 后才能本地检索全文。未下载或执行仓库代码。
+
+知乎可通过环境变量 ZHIHU_ACCESS_SECRET 或交互输入密钥。调用前查询免费余额，未知或不足两次时停止，余额可能有延迟。一次搜索最多 10 条，--new-only 仅在本次响应内去重。摘要与正文分开保存，show 查看本地内容，read 仍使用浏览器读取单篇文章或回答。local 可跨来源检索，知乎两种入口共享同一批本地记录。

@@ -1,8 +1,8 @@
-"""Local research index. Only normalized IDs and visible text are stored."""
+﻿"""Local research index. Only normalized IDs and visible text are stored."""
 import argparse, hashlib, json, os, re, sqlite3, sys
 from pathlib import Path
 from browser import tab, HOME
-import zhihu
+import zhihu, sources
 
 def valid(s):
     return bool(re.fullmatch('[a-zA-Z0-9]{16,40}',s or ''))
@@ -15,6 +15,7 @@ def db(path):
     con.row_factory=sqlite3.Row
     con.executescript("""
     CREATE TABLE IF NOT EXISTS notes(id TEXT PRIMARY KEY,title TEXT,author TEXT,uid TEXT,body TEXT DEFAULT '',comments TEXT DEFAULT '',ocr TEXT DEFAULT '',fetched TEXT);
+    CREATE TABLE IF NOT EXISTS previews(id TEXT PRIMARY KEY,excerpt TEXT,updated TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE IF NOT EXISTS hits(topic TEXT,q TEXT,id TEXT,seen TEXT DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(topic,q,id));
     CREATE TABLE IF NOT EXISTS routes(id TEXT PRIMARY KEY,q TEXT,ordering TEXT,depth INTEGER);
     CREATE TABLE IF NOT EXISTS marks(topic TEXT,id TEXT,state TEXT,memo TEXT,PRIMARY KEY(topic,id));
@@ -27,8 +28,9 @@ def db(path):
 
 def index(con,nid):
     r=con.execute("SELECT * FROM notes WHERE id=?",(nid,)).fetchone()
+    preview=con.execute('SELECT excerpt FROM previews WHERE id=?',(nid,)).fetchone()
     con.execute("DELETE FROM idx WHERE id=?",(nid,))
-    con.execute("INSERT INTO idx VALUES(?,?)",(nid,' '.join(r[k] for k in ('title','author','body','comments','ocr'))))
+    con.execute("INSERT INTO idx VALUES(?,?)",(nid,' '.join(r[k] for k in ('title','author','body','comments','ocr'))+' '+(preview[0] if preview else '')))
 
 def save(con,topic,q,card):
     nid,title,author,uid=card
@@ -215,6 +217,44 @@ def zh_fetch(con,a,folder):
         if not comments and row and row['comments']:print('保留上次评论缓存')
 
 
+def api_search(con,a):
+    if a.source=='github':
+        stream=sources.github_search(a.term,a.issues,a.sort,a.limit,a.new_only)
+    else:
+        import getpass
+        secret=getpass.getpass("知乎 Access Secret: ") if a.ask_secret else os.getenv('ZHIHU_ACCESS_SECRET')
+        stream=sources.zh_search(a.term,a.sort,a.limit,secret)
+    seen=set()
+    added=shown=0
+    for key,title,author,excerpt in stream:
+        if key in seen:continue
+        seen.add(key)
+        with con:
+            fresh=save(con,a.topic,a.source+':'+a.term,[key,title,author,''])
+            if excerpt:
+                con.execute('INSERT OR REPLACE INTO previews(id,excerpt) VALUES(?,?)',(key,clean(excerpt)))
+                index(con,key)
+        added+=fresh
+        if fresh or not a.new_only:
+            print(key,clean(title),clean(excerpt)[:a.preview] if a.preview else '')
+            shown+=1
+        if shown>=a.limit or len(seen)>=200:break
+    print(f'{a.source} 本轮 {len(seen)} 新增 {added} 已收录 {len(seen)-added}')
+
+
+def gh_fetch(con,a):
+    row=con.execute('SELECT fetched FROM notes WHERE id=?',(a.term,)).fetchone()
+    if row and row[0] and not a.refresh:
+        print('本地缓存')
+        return
+    title,author,body,comments=sources.github_read(a.term,a.comments)
+    with con:
+        save(con,a.topic,'github:read',[a.term,title,author,''])
+        con.execute('UPDATE notes SET title=?,author=?,body=?,comments=?,fetched=CURRENT_TIMESTAMP WHERE id=?',
+                    (clean(title),clean(author),clean(body),clean(chr(10).join(comments)),a.term))
+        index(con,a.term)
+
+
 def local(con,a):
     sql="""SELECT n.id,n.title,n.author,n.uid,n.fetched,coalesce(m.state,'未标记') state,m.memo
          FROM notes n LEFT JOIN marks m ON n.id=m.id AND m.topic=? WHERE """
@@ -225,8 +265,9 @@ def local(con,a):
     else:
         sql+="n.id IN (SELECT id FROM idx WHERE instr(lower(content),lower(?))>0)"
         params.append(a.term)
-    if getattr(a,'source',None)=='zhihu':sql+=" AND n.id LIKE 'zh:%'"
-    if getattr(a,'source',None)=='xhs':sql+=" AND n.id NOT LIKE 'zh:%'"
+    if getattr(a,'source',None) in ('zhihu','zhihu-api'):sql+=" AND n.id LIKE 'zh:%'"
+    if getattr(a,'source',None)=='github':sql+=" AND n.id LIKE 'gh:%'"
+    if getattr(a,'source',None)=='xhs':sql+=" AND n.id NOT LIKE '%:%'"
     if a.unread:sql+=" AND m.state IS NULL"
     if a.author:sql+=" AND n.uid=?";params.append(a.author)
     if a.topic_only:
@@ -238,11 +279,11 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument('cmd',choices=['login','search','author','read','local','mark','show','authors'])
     p.add_argument('term',nargs='?',default='')
-    p.add_argument('--source',choices=['xhs','zhihu'])
+    p.add_argument('--source',choices=['xhs','zhihu','zhihu-api','github'])
     p.add_argument('--html',type=Path,help='离线导入已保存的知乎 HTML')
     p.add_argument('--topic' ,default='default')
     p.add_argument('--review-only',action='store_true',help='read/show 仅输出 OCR 待核对内容')
-    p.add_argument('--sort',choices=['default','latest','likes','comments','saves'])
+    p.add_argument('--sort',choices=['default','latest','likes','comments','saves','stars'])
     p.add_argument('--replies',type=int,choices=range(6),default=0,help='最多展开几次折叠回复')
     p.add_argument('--query');p.add_argument('--author')
     p.add_argument('--state',choices=['读过','跟进','已验证','跳过'],default='读过')
@@ -250,7 +291,17 @@ def main():
     for name in ['new-only','refresh','unread','topic-only']:p.add_argument('--'+name,action='store_true')
     for name,default,cap in [('scroll',None,20),('limit',40,200),('comments',12,60),('ocr',0,30)]:
         p.add_argument('--'+name,type=int,default=default,metavar='N')
+    p.add_argument('--issues',action='store_true',help='GitHub Issues 搜索')
+    p.add_argument('--ask-secret',action='store_true',help='不回显输入本次知乎 API 密钥')
+    p.add_argument('--preview',type=int,default=0,help='打印最多 N 字摘要')
     a=p.parse_args()
+    if not 0<=a.preview<=2000:p.error('摘要长度限制为 0 到 2000')
+    if a.issues and not (a.cmd=='search' and a.source=='github'):p.error('--issues 仅适用于 GitHub 搜索')
+    if a.ask_secret and not (a.cmd=='search' and a.source=='zhihu-api'):p.error('--ask-secret 仅适用于知乎 API 搜索')
+    if a.source=='zhihu-api' and a.cmd not in ('local','search'):p.error('API 只返回摘要，使用 show 查看')
+    if a.cmd=='search' and not a.term.strip():p.error('请输入搜索词')
+    if a.sort=='stars' and a.source!='github':p.error('stars 仅适用于 GitHub')
+    if a.source=='zhihu-api' and a.sort=='saves':p.error('不支持收藏排序')
     a.explicit_scroll=a.scroll is not None
     if a.scroll is None:a.scroll=10 if a.new_only else 4
     if a.sort and a.cmd not in ('search','read'):p.error('仅 search/read 支持排序')
@@ -259,11 +310,18 @@ def main():
     folder=Path(os.getenv('XHS_DATA',Path(__file__).parent/'data'))
     folder.mkdir(parents=True,exist_ok=True)
     con=db(folder/'notes.sqlite')
-    if a.cmd in ('read','show','mark') and (a.source=='zhihu' or a.term.startswith(('zh:','https://'))):
-        try:a.term=zhihu.normalize(a.term)
-        except ValueError as exc:p.error(str(exc))
-        if a.source=='xhs':p.error('来源与 ID 不匹配')
-        a.source='zhihu'
+    if a.cmd in ('read','show','mark'):
+        if a.source=='github' or a.term.startswith(('gh:','https://github.com/')):
+            if a.source not in (None,'github'):p.error('来源不匹配')
+            a.term=sources.gh_id(a.term)
+            a.source='github'
+        elif a.source=='zhihu' or a.term.startswith(('zh:','https://')):
+            if not re.fullmatch('zh:topic:[0-9]+',a.term):a.term=zhihu.normalize(a.term)
+            if a.source=='xhs':p.error('来源不匹配')
+            a.source='zhihu'
+            if a.term.startswith('zh:topic:') and a.cmd=='read':p.error('问题请用 show 查看摘要，read 需要单条回答')
+    if a.source=='github' and (a.cmd in ('author','authors') or a.replies or a.ocr or a.query or a.sort in ('likes','saves')):
+        p.error('GitHub 支持仓库、Issues、README 和本地检索')
     if a.html and (a.cmd!='read' or a.source!='zhihu' or a.ocr):p.error('离线 HTML 仅适用于知乎 read，不加载外部图片')
     if a.cmd=='login' and a.source!='zhihu':p.error('请使用 login --source zhihu')
     if a.source=='zhihu' and (a.cmd in ('author','authors') or a.replies or a.sort or a.query):
@@ -273,6 +331,7 @@ def main():
             page.goto(zhihu.BASE,wait_until='domcontentloaded')
             print('请在独立 Edge 窗口内登录，完成后关闭该标签。',flush=True)
             page.wait_for_event('close',timeout=0)
+    elif a.cmd=='search' and a.source in ('github','zhihu-api'):api_search(con,a)
     elif a.cmd=='search' and a.source=='zhihu':
         if not a.term.strip():p.error('缺少关键词')
         def store(card):
@@ -294,16 +353,19 @@ def main():
         for r in con.execute("SELECT uid,author,count(*) FROM notes WHERE uid!='' GROUP BY uid ORDER BY count(*) DESC LIMIT ?",(a.limit,)):print(*r)
     else:
         if a.cmd=='read':
-            if a.source=='zhihu':zh_fetch(con,a,folder)
+            if a.source=='github':gh_fetch(con,a)
+            elif a.source=='zhihu':zh_fetch(con,a,folder)
             else:fetch(con,a)
         r=con.execute("SELECT * FROM notes WHERE id=?",(a.term,)).fetchone()
         if not r:raise RuntimeError('未收录')
         if a.cmd=='mark':
             with con:con.execute("INSERT OR REPLACE INTO marks VALUES(?,?,?,?)",(a.topic,a.term,a.state,clean(a.memo)))
         else:
-            print(zhihu.link(a.term) if a.source=='zhihu' else HOME+'/'+a.term,r['title'],'缓存时间 UTC',r['fetched'] or '仅标题')
+            print(sources.link(a.term) if a.source in ('zhihu','github') else HOME+'/'+a.term,r['title'],'缓存时间 UTC',r['fetched'] or '未读取全文')
             if not a.review_only:
-                print('【正文】',r['body'],'【已加载评论】',r['comments'],sep='\n')
+                preview=con.execute('SELECT excerpt FROM previews WHERE id=?',(a.term,)).fetchone()
+                if preview:print('【搜索摘要】',preview[0])
+                if r['fetched']:print('【正文】',r['body'],'【已加载评论】',r['comments'],sep='\n')
             show_ocr(con,r,a.review_only)
     con.close()
 def cli():
