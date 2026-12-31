@@ -1,6 +1,8 @@
-# xhs-research
+# SourceScout
 
-本地只读的小红书公开笔记研究工具。通过已授权的专用 Chromium 会话在临时标签中读取网页，结束后关闭该标签。项目不托管登录，遇到验证或访问限制请停止，回到专用浏览器手动处理。
+在本地检索、阅读和整理小红书、知乎与 GitHub 的公开内容。主命令为 `scout`，保留 `xhs` 兼容已有脚本。
+
+小红书浏览器模式通过已授权的专用 Chromium 会话在临时标签中读取网页，结束后关闭该标签。项目不托管登录，遇到验证或访问限制请停止，回到专用浏览器手动处理。
 
 ## 安装
 
@@ -10,7 +12,7 @@
     .venv/Scripts/python.exe -m pip install -e ".[ocr]"
     .venv/Scripts/python.exe -m unittest -v
     $env:PYTHONUTF8='1'
-    $x = (Resolve-Path .venv/Scripts/xhs.exe).Path
+    $x = (Resolve-Path .venv/Scripts/scout.exe).Path
 
 默认沿用用户目录 .codex/skills/xiaohongshu-search/local.json 的 port_file。也可设置 XHS_CDP_PORT_FILE 或 XHS_CDP_PORT 指向已授权的本机专用浏览器。不要向网络开放调试接口。离线命令无需浏览器。
 
@@ -58,7 +60,7 @@ browser.py 负责页面操作，research.py 管理 CLI、SQLite、OCR。页面�
 安装 Edge，在项目虚拟环境运行以下命令。登录可直接双击 zhihu-login.cmd，手动完成后关闭浏览器窗口。使用单独的 data/zhihu-profile，仅保存在本机，勿上传或复制浏览器资料。正在登录时不要同时发起搜索。
 
     .venv/Scripts/python.exe -m pip install -e ".[zhihu,ocr]"
-    $x = (Resolve-Path .venv/Scripts/xhs.exe).Path
+    $x = (Resolve-Path .venv/Scripts/scout.exe).Path
     & $x login --source zhihu
     & $x search "ROE 稳定性" --source zhihu --topic quant --limit 15 --scroll 4
     & $x read zh:q:问题数字ID:a:回答数字ID --topic quant --comments 10 --ocr 2
@@ -77,13 +79,13 @@ search 默认仍搜小红书，local 默认跨来源。知乎搜索使用网页�
 在项目虚拟环境中运行。升级已有安装后执行 `python -m pip install --no-deps -e .`。
 
 ```powershell
-xhs search "ROE 稳定性 因子 in:readme" --source github --topic source_eval --limit 10 --preview 100
-xhs read gh:wifaquant/hs300
-xhs search "repo:microsoft/qlib factor" --source github --issues --limit 5
-xhs read gh:microsoft/qlib/issues/2379 --comments 5
-xhs local "_group_return" --source github
-xhs search "ROE 稳定性 因子" --source zhihu-api --ask-secret --topic source_eval --limit 10 --preview 100
-xhs show zh:p:595717883
+scout search "ROE 稳定性 因子 in:readme" --source github --topic source_eval --limit 10 --preview 100
+scout read gh:wifaquant/hs300
+scout search "repo:microsoft/qlib factor" --source github --issues --limit 5
+scout read gh:microsoft/qlib/issues/2379 --comments 5
+scout local "_group_return" --source github
+scout search "ROE 稳定性 因子" --source zhihu-api --ask-secret --topic source_eval --limit 10 --preview 100
+scout show zh:p:595717883
 ```
 
 GitHub 使用匿名公开接口，受 IP 额度限制。仓库可按 --sort stars 排序，Issues 可按 --sort comments 排序。仓库 read 保存 README，Issue read 保存正文及指定数量的首批评论。更新缓存用 --refresh。搜索 in:readme 只定位仓库，需 read 后才能本地检索全文。未下载或执行仓库代码。

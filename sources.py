@@ -18,7 +18,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 def request(url, params=None, headers=None):
     req=Request(url+('?' + urlencode(params) if params else ''),headers={
-        'User-Agent':'xhs-research/0.2',**(headers or {})})
+        'User-Agent':'source-scout/0.2',**(headers or {})})
     try:
         with build_opener(NoRedirect).open(req,timeout=18) as r:
             return json.load(r)
